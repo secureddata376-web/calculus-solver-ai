@@ -1,0 +1,241 @@
+package com.example.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.data.MathProblemRepository
+import com.example.data.api.Content
+import com.example.data.api.GenerateContentRequest
+import com.example.data.api.GenerationConfig
+import com.example.data.api.InlineData
+import com.example.data.api.MathSolution
+import com.example.data.api.Part
+import com.example.data.api.RetrofitClient
+import com.example.data.db.MathProblemEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+
+sealed interface MathSolverUiState {
+    object Idle : MathSolverUiState
+    object Loading : MathSolverUiState
+    data class Success(val solution: MathSolution) : MathSolverUiState
+    data class Error(val message: String) : MathSolverUiState
+}
+
+class MathSolverViewModel(private val repository: MathProblemRepository) : ViewModel() {
+
+    private val _uiState = MutableStateFlow<MathSolverUiState>(MathSolverUiState.Idle)
+    val uiState: StateFlow<MathSolverUiState> = _uiState.asStateFlow()
+
+    private val _capturedBitmap = MutableStateFlow<Bitmap?>(null)
+    val capturedBitmap: StateFlow<Bitmap?> = _capturedBitmap.asStateFlow()
+
+    private val _currentScreen = MutableStateFlow(Screen.CAMERA)
+    val currentScreen: StateFlow<Screen> = _currentScreen.asStateFlow()
+
+    // Query reactive stream of previously saved items
+    val historyItems: StateFlow<List<MathProblemEntity>> = repository.allProblems
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    enum class Screen {
+        CAMERA,
+        RESULT,
+        HISTORY
+    }
+
+    fun setScreen(screen: Screen) {
+        _currentScreen.value = screen
+        if (screen == Screen.CAMERA) {
+            // Keep state clean when moving back to camera
+            _uiState.value = MathSolverUiState.Idle
+            _capturedBitmap.value = null
+        }
+    }
+
+    fun setCapturedBitmap(bitmap: Bitmap?) {
+        _capturedBitmap.value = bitmap
+    }
+
+    fun solveWithText(userText: String) {
+        solveProblem(null, userText)
+    }
+
+    fun solveCapturedImage(bitmap: Bitmap, customPrompt: String? = null) {
+        _capturedBitmap.value = bitmap
+        solveProblem(bitmap, customPrompt)
+    }
+
+    private fun solveProblem(bitmap: Bitmap?, customPrompt: String? = null) {
+        viewModelScope.launch {
+            _uiState.value = MathSolverUiState.Loading
+            _currentScreen.value = Screen.RESULT
+
+            try {
+                val apiKey = BuildConfig.GEMINI_API_KEY
+                if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
+                    _uiState.value = MathSolverUiState.Error(
+                        "API Key is empty or placeholder. Please configure your GEMINI_API_KEY in the AI Studio Secrets panel."
+                    )
+                    return@launch
+                }
+
+                val promptParts = mutableListOf<Part>()
+                if (bitmap != null) {
+                    val base64Image = withContext(Dispatchers.Default) {
+                        bitmap.toBase64()
+                    }
+                    promptParts.add(Part(inlineData = InlineData(mimeType = "image/jpeg", data = base64Image)))
+                }
+
+                val promptText = if (!customPrompt.isNullOrBlank()) {
+                    customPrompt
+                } else {
+                    "Recognize and solve this differentiation or integration equation from the workspace or text. Output detailed steps."
+                }
+                promptParts.add(Part(text = promptText))
+
+                val request = GenerateContentRequest(
+                    contents = listOf(Content(parts = promptParts)),
+                    generationConfig = GenerationConfig(
+                        responseMimeType = "application/json",
+                        temperature = 0.1
+                    ),
+                    systemInstruction = Content(
+                        parts = listOf(Part(text = SYSTEM_INSTRUCTION_TEXT))
+                    )
+                )
+
+                val response = RetrofitClient.service.generateContent(apiKey, request)
+                val rawText = response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
+
+                if (rawText.isNullOrBlank()) {
+                    _uiState.value = MathSolverUiState.Error("No output generated by the AI model. Check your math problem clarity.")
+                    return@launch
+                }
+
+                val cleanedJson = cleanJsonResponse(rawText)
+                Log.d("MathSolverVM", "Cleaned API Response: $cleanedJson")
+
+                val adapter = RetrofitClient.moshiInstance.adapter(MathSolution::class.java)
+                val mathSolution = withContext(Dispatchers.Default) {
+                    adapter.fromJson(cleanedJson)
+                }
+
+                if (mathSolution == null) {
+                    _uiState.value = MathSolverUiState.Error("Failed to parse the mathematical solution. Please try again.")
+                    return@launch
+                }
+
+                if (mathSolution.error != null) {
+                    _uiState.value = MathSolverUiState.Error(mathSolution.error)
+                    return@launch
+                }
+
+                _uiState.value = MathSolverUiState.Success(mathSolution)
+
+                // Save to local database background thread
+                saveToHistory(mathSolution)
+
+            } catch (e: Exception) {
+                Log.e("MathSolverVM", "Error resolving math", e)
+                _uiState.value = MathSolverUiState.Error("Failed to solve problem: ${e.localizedMessage ?: e.message}")
+            }
+        }
+    }
+
+    private fun saveToHistory(solution: MathSolution) {
+        viewModelScope.launch {
+            try {
+                val entity = MathProblemEntity(
+                    detectedProblem = solution.detectedProblem,
+                    problemType = solution.problemType,
+                    solution = solution.solution,
+                    steps = solution.steps
+                )
+                repository.insert(entity)
+            } catch (e: Exception) {
+                Log.e("MathSolverVM", "Failed to insert into Room database", e)
+            }
+        }
+    }
+
+    fun deleteProblem(problemId: Int) {
+        viewModelScope.launch {
+            repository.deleteById(problemId)
+        }
+    }
+
+    fun clearAllHistory() {
+        viewModelScope.launch {
+            repository.clearAll()
+        }
+    }
+
+    private fun Bitmap.toBase64(): String {
+        val outputStream = ByteArrayOutputStream()
+        compress(Bitmap.CompressFormat.JPEG, 80, outputStream)
+        return Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private fun cleanJsonResponse(raw: String): String {
+        var cleaned = raw.trim()
+        if (cleaned.startsWith("```json")) {
+            cleaned = cleaned.substring("```json".length)
+        } else if (cleaned.startsWith("```")) {
+            cleaned = cleaned.substring("```".length)
+        }
+        if (cleaned.endsWith("```")) {
+            cleaned = cleaned.substring(0, cleaned.length - "```".length)
+        }
+        return cleaned.trim()
+    }
+
+    companion object {
+        private const val SYSTEM_INSTRUCTION_TEXT = """
+You are an expert mathematician specializing in Calculus, specifically Differentiation and Integration.
+Your task is to analyze the user's math problem (provided as an image of a handwritten or typed problem, direct text, or both), perform OCR to identify it accurately, solve it step-by-step with elegant, rigorous, and clear mathematical logic, and return a clean structured JSON response.
+
+IMPORTANT: The response MUST be pure valid JSON matching this structure and schema exactly:
+{
+  "detected_problem": "<reconstructed mathematical problem in clean standard notation/LaTeX/plain text>",
+  "problem_type": "<'Differentiation' or 'Integration' or 'Other'>",
+  "solution": "<the final mathematical result/solution>",
+  "steps": [
+    {
+      "title": "<short name for the step, e.g., 'Apply Power Rule' or 'u-substitution'>",
+      "explanation": "<detailed text explaining the mathematical rule used, logic applied, and how it applies to this step>",
+      "math": "<the mathematical formula/expression corresponding to this step>"
+    }
+  ],
+  "error": <null if solved successfully, or a descriptive String if the image is not a calculus problem, contains no recognizable equation, or is extremely blurry>
+}
+
+Ensure to output clean JSON. Do not wrap the JSON output in markdown ```json blocks! Return pure JSON.
+"""
+
+        fun provideFactory(context: Context): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                val repository = MathProblemRepository(context.applicationContext)
+                return MathSolverViewModel(repository) as T
+            }
+        }
+    }
+}

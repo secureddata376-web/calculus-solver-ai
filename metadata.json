@@ -1,0 +1,6 @@
+{
+  "name": "Math Solver",
+  "description": "An interactive tool to solve differentiation and integration equations step-by-step from captured photos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
